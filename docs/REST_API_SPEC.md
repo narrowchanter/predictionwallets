@@ -1,0 +1,771 @@
+# PredictionWallets REST API Specification
+
+Status: Proposed  
+Last updated: 2026-03-12  
+Scope: Product spec and rollout plan for a REST-first API, stacked on top of the existing MCP wallet-balance work
+
+## Summary
+
+PredictionWallets should expose a REST API as the primary integration surface for wallet balance retrieval, service discovery, and production usage controls. MCP remains supported, but only as a thin adapter over the same shared core services and response DTOs.
+
+This direction keeps the product contract aligned with how non-LLM clients actually integrate: browsers, servers, scripts, and SDKs expect HTTP semantics, stable auth, rate limits, caching, and observability. MCP still matters for tool-driven workflows, but it should not be the place where business logic, rollout policy, or compatibility decisions live.
+
+## Product Goals
+
+- Provide a stable HTTP API for single-wallet and multi-wallet balance reads.
+- Preserve the current wallet-balance data model so REST and MCP can share core logic and response types.
+- Make partial upstream failures explicit without hiding successful balance data.
+- Support two access tiers in v1: anonymous demo access and authenticated API-key access.
+- Add production controls that do not fit naturally in MCP: rate limiting, cache policy, abuse guardrails, request tracing, and versioning.
+- Make future expansion to additional chains and endpoints additive inside a versioned API surface.
+
+## Non-Goals
+
+- No write APIs in v1.
+- No historical trade, PnL, or export endpoints in v1.
+- No streaming or websocket interface in v1.
+- No user account management or billing UI in v1.
+- No support for non-Polygon chains in the initial REST launch.
+- No attempt to make MCP the canonical external contract.
+
+## Why REST Primary and MCP Secondary
+
+REST should be the primary interface because it matches the operational needs of this product:
+
+- HTTP is the standard integration path for first-party UI, third-party backends, serverless jobs, and SDKs.
+- Rate limiting, auth, cache headers, CDN behavior, request IDs, and 429 semantics are all first-class in REST and awkward in MCP.
+- REST makes rollout safer because versioning and deprecation policy are explicit at the URL and header level.
+- Observability is cleaner when the product API is a normal HTTP surface with standard metrics and logs.
+- MCP is still useful for LLM agents and tool-calling clients, but it should adapt the shared core service contract instead of defining it.
+
+Decision:
+
+- New product capabilities land in REST first.
+- MCP exposes a subset or mirror of REST-backed capabilities when they are useful for tool clients.
+- Shared core services own request validation, upstream fetch logic, normalization, and DTO construction.
+- The MCP layer owns only transport concerns: tool registration, argument translation, and response formatting for MCP clients.
+
+## API Principles
+
+- Base URL: `https://api.predictionwallets.com/v1`
+- Media type: `application/json`
+- Supported chain in v1: `polygon`
+- Wallet addresses are normalized by trimming whitespace and preserving the caller's first-seen casing in responses.
+- Batch requests deduplicate wallet addresses case-insensitively before upstream fan-out.
+- Wallet-level failures are reported inline so one bad wallet does not fail a whole batch.
+- Request-level failures use standard HTTP status codes plus a stable error envelope.
+
+## Architecture
+
+### Text Diagram
+
+```text
+External Client / First-Party UI
+  -> REST API (/v1)
+  -> Auth + Rate Limit + Request Validation
+  -> Shared Wallet Balance Service
+  -> Cache
+  -> Polymarket Data API
+  -> Polygon RPC
+
+LLM / MCP Client
+  -> MCP Adapter
+  -> Shared Wallet Balance Service
+```
+
+### Mermaid Diagram
+
+```mermaid
+flowchart LR
+    Client[Browser / Server Client] --> REST[REST API /v1]
+    MCPClient[LLM / MCP Client] --> MCP[MCP Adapter]
+    REST --> Guard[Auth, Rate Limits, Validation]
+    Guard --> Core[Shared Wallet Balance Service]
+    MCP --> Core
+    Core --> Cache[Read-through Cache]
+    Core --> Poly[Polymarket Data API]
+    Core --> RPC[Polygon RPC]
+    Core --> Obs[Metrics, Logs, Traces]
+```
+
+## API Surface
+
+| Endpoint | Method | Purpose | Notes |
+| --- | --- | --- | --- |
+| `/v1/wallets/{walletAddress}/balance` | `GET` | Fetch normalized balance data for one wallet | Primary read path for direct integrations |
+| `/v1/wallets/balances` | `POST` | Fetch normalized balance data for multiple wallets | Request body allows batch input and dedupe semantics |
+| `/v1/health` | `GET` | Lightweight health check | Public, coarse health only |
+| `/v1/metadata` | `GET` | Discover supported chains, limits, and API capabilities | Cacheable and safe for clients to poll |
+
+Common request headers:
+
+- `Authorization: Bearer <api_key>` preferred for authenticated usage
+- `x-api-key: <api_key>` supported for clients that cannot set bearer auth
+- `x-request-id: <client-generated-id>` optional; echoed back if supplied, otherwise generated by the service
+
+Common response headers:
+
+- `x-request-id`
+- `x-api-version: v1`
+- `cache-control`
+- `x-ratelimit-limit`
+- `x-ratelimit-remaining`
+- `x-ratelimit-reset`
+- `x-ratelimit-requested-units`
+- `retry-after` on `429`
+
+## Schemas
+
+### Common Objects
+
+#### Wallet Balance Line Item
+
+```json
+{
+  "symbol": "USDC.e",
+  "name": "USD Coin (PoS)",
+  "assetType": "token",
+  "source": "polygon-usdc",
+  "amount": 10.25,
+  "valueUsd": 10.25,
+  "decimals": 6,
+  "tokenAddress": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+}
+```
+
+Fields:
+
+- `assetType`: `"portfolio"` or `"token"`
+- `source`: `"polymarket-value"` or `"polygon-usdc"`
+- `amount`: normalized human-readable amount
+- `valueUsd`: USD-normalized value used in totals
+- `tokenAddress`: `null` for synthetic portfolio rows
+
+#### Wallet Error
+
+```json
+{
+  "code": "PARTIAL_UPSTREAM_FAILURE",
+  "message": "Some upstream balance sources failed for this wallet.",
+  "sources": [
+    {
+      "source": "polygon-usdc",
+      "message": "Upstream request timed out after 10000ms."
+    }
+  ]
+}
+```
+
+Wallet error codes in v1:
+
+- `INVALID_ADDRESS`
+- `PARTIAL_UPSTREAM_FAILURE`
+- `UPSTREAM_FAILURE`
+
+#### Request Error Envelope
+
+```json
+{
+  "error": {
+    "code": "BATCH_LIMIT_EXCEEDED",
+    "message": "A maximum of 25 unique wallet addresses can be requested at once.",
+    "retryable": false,
+    "requestId": "req_01HV6P4Z9YAZM4QW4WQH1P8MTR"
+  }
+}
+```
+
+Request-level error fields:
+
+- `code`: stable machine-readable error code
+- `message`: human-readable summary
+- `retryable`: whether the caller should retry without changing inputs
+- `requestId`: value from `x-request-id`
+
+## Endpoint Contracts
+
+### 1. Single Wallet
+
+`GET /v1/wallets/{walletAddress}/balance`
+
+Query parameters:
+
+- `chain`: optional, defaults to `polygon`
+
+Behavior:
+
+- Returns one normalized wallet result.
+- Invalid wallet addresses are returned inline as `wallet.error.code = "INVALID_ADDRESS"` so the body shape stays aligned with batch responses and current MCP behavior.
+- The endpoint remains cacheable because the response is deterministic for a given input and timestamp window.
+
+Example request:
+
+```http
+GET /v1/wallets/0x1234567890abcdef1234567890abcdef12345678/balance?chain=polygon HTTP/1.1
+Host: api.predictionwallets.com
+Authorization: Bearer pw_live_example
+X-Request-Id: req_demo_single
+```
+
+Example response:
+
+```json
+{
+  "chain": "polygon",
+  "timestamp": "2026-03-12T06:00:00.000Z",
+  "wallet": {
+    "walletAddress": "0x1234567890abcdef1234567890abcdef12345678",
+    "chain": "polygon",
+    "timestamp": "2026-03-12T06:00:00.000Z",
+    "totals": {
+      "usd": 135.75,
+      "assetsTracked": 2
+    },
+    "tokenBreakdown": [
+      {
+        "symbol": "POLYMARKET_PORTFOLIO",
+        "name": "Polymarket portfolio value",
+        "assetType": "portfolio",
+        "source": "polymarket-value",
+        "amount": 125.5,
+        "valueUsd": 125.5,
+        "decimals": 2,
+        "tokenAddress": null
+      },
+      {
+        "symbol": "USDC.e",
+        "name": "USD Coin (PoS)",
+        "assetType": "token",
+        "source": "polygon-usdc",
+        "amount": 10.25,
+        "valueUsd": 10.25,
+        "decimals": 6,
+        "tokenAddress": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+      }
+    ],
+    "error": null
+  }
+}
+```
+
+Single-wallet invalid-address example:
+
+```json
+{
+  "chain": "polygon",
+  "timestamp": "2026-03-12T06:00:00.000Z",
+  "wallet": {
+    "walletAddress": "not-a-wallet",
+    "chain": "polygon",
+    "timestamp": "2026-03-12T06:00:00.000Z",
+    "totals": {
+      "usd": 0,
+      "assetsTracked": 0
+    },
+    "tokenBreakdown": [],
+    "error": {
+      "code": "INVALID_ADDRESS",
+      "message": "Wallet address must be a 42-character 0x-prefixed hex string."
+    }
+  }
+}
+```
+
+### 2. Multi-Wallet
+
+`POST /v1/wallets/balances`
+
+Request body:
+
+```json
+{
+  "walletAddresses": [
+    "0x1234567890abcdef1234567890abcdef12345678",
+    "0xabcdef1234567890abcdef1234567890abcdef12",
+    "0x1234567890ABCDEF1234567890ABCDEF12345678"
+  ],
+  "chain": "polygon"
+}
+```
+
+Rules:
+
+- `walletAddresses` must contain at least one entry.
+- Batch dedupe is case-insensitive.
+- Request order is preserved for first-seen unique wallets.
+- Default authenticated max is `25` unique wallets.
+- Anonymous demo max is `5` unique wallets.
+
+Example response:
+
+```json
+{
+  "chain": "polygon",
+  "timestamp": "2026-03-12T06:00:00.000Z",
+  "wallets": [
+    {
+      "walletAddress": "0x1234567890abcdef1234567890abcdef12345678",
+      "chain": "polygon",
+      "timestamp": "2026-03-12T06:00:00.000Z",
+      "totals": {
+        "usd": 135.75,
+        "assetsTracked": 2
+      },
+      "tokenBreakdown": [
+        {
+          "symbol": "POLYMARKET_PORTFOLIO",
+          "name": "Polymarket portfolio value",
+          "assetType": "portfolio",
+          "source": "polymarket-value",
+          "amount": 125.5,
+          "valueUsd": 125.5,
+          "decimals": 2,
+          "tokenAddress": null
+        },
+        {
+          "symbol": "USDC.e",
+          "name": "USD Coin (PoS)",
+          "assetType": "token",
+          "source": "polygon-usdc",
+          "amount": 10.25,
+          "valueUsd": 10.25,
+          "decimals": 6,
+          "tokenAddress": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+        }
+      ],
+      "error": null
+    },
+    {
+      "walletAddress": "0xabcdef1234567890abcdef1234567890abcdef12",
+      "chain": "polygon",
+      "timestamp": "2026-03-12T06:00:00.000Z",
+      "totals": {
+        "usd": 0,
+        "assetsTracked": 1
+      },
+      "tokenBreakdown": [
+        {
+          "symbol": "POLYMARKET_PORTFOLIO",
+          "name": "Polymarket portfolio value",
+          "assetType": "portfolio",
+          "source": "polymarket-value",
+          "amount": 0,
+          "valueUsd": 0,
+          "decimals": 2,
+          "tokenAddress": null
+        }
+      ],
+      "error": {
+        "code": "PARTIAL_UPSTREAM_FAILURE",
+        "message": "Some upstream balance sources failed for this wallet.",
+        "sources": [
+          {
+            "source": "polygon-usdc",
+            "message": "Upstream request timed out after 10000ms."
+          }
+        ]
+      }
+    }
+  ],
+  "summary": {
+    "requested": 3,
+    "unique": 2,
+    "duplicatesRemoved": 1,
+    "successful": 1,
+    "failed": 1
+  }
+}
+```
+
+### 3. Health
+
+`GET /v1/health`
+
+Behavior:
+
+- Public and lightweight.
+- Intended for load balancers, uptime checks, and client readiness checks.
+- Should not expose deep dependency diagnostics beyond coarse status in the public contract.
+
+Example response:
+
+```json
+{
+  "status": "ok",
+  "service": "predictionwallets",
+  "version": "v1",
+  "timestamp": "2026-03-12T06:00:00.000Z",
+  "checks": {
+    "api": "ok",
+    "upstreams": "ok"
+  }
+}
+```
+
+Status values:
+
+- `ok`: service healthy enough to serve traffic
+- `degraded`: serving traffic with known upstream or cache impairment
+- `down`: health endpoint reachable but service not accepting balance traffic
+
+### 4. Metadata
+
+`GET /v1/metadata`
+
+Behavior:
+
+- Public and cacheable.
+- Lets clients discover limits and capabilities without scraping docs.
+- Safe place to publish chain support, batch caps, auth modes, and MCP compatibility notes.
+
+Example response:
+
+```json
+{
+  "service": "predictionwallets",
+  "version": "v1",
+  "supportedChains": [
+    "polygon"
+  ],
+  "limits": {
+    "maxUniqueWalletsPerBatch": {
+      "anonymous": 5,
+      "apiKey": 25
+    }
+  },
+  "auth": {
+    "anonymousDemo": true,
+    "apiKeys": true
+  },
+  "cacheTtlSeconds": {
+    "health": 0,
+    "metadata": 300,
+    "singleWalletBalance": 15,
+    "multiWalletAssembly": 5
+  },
+  "mcp": {
+    "supported": true,
+    "mode": "thin-adapter",
+    "tools": [
+      "get_wallet_balance",
+      "get_multi_wallet_balances"
+    ]
+  }
+}
+```
+
+## Error Model
+
+The API uses two layers of error handling.
+
+### Request-Level Errors
+
+Request-level errors mean the server could not safely or meaningfully execute the request as sent. These return non-`200` HTTP responses with the request error envelope.
+
+| HTTP Status | Code | When |
+| --- | --- | --- |
+| `400` | `BAD_REQUEST` | Invalid JSON, missing required body fields, unsupported query shape |
+| `400` | `UNSUPPORTED_CHAIN` | Chain other than `polygon` requested |
+| `400` | `BATCH_LIMIT_EXCEEDED` | Unique wallet count exceeds the caller's tier limit |
+| `401` | `UNAUTHORIZED` | API key missing for a key-only route or invalid auth scheme |
+| `403` | `FORBIDDEN` | Key valid but blocked or scope-restricted |
+| `413` | `REQUEST_TOO_LARGE` | Body exceeds the API body-size cap |
+| `429` | `RATE_LIMITED` | Weighted rate budget exceeded |
+| `502` | `BAD_GATEWAY` | Both upstream systems unavailable before a valid wallet response can be assembled |
+| `504` | `UPSTREAM_TIMEOUT` | Request exceeded the end-to-end timeout budget |
+
+### Wallet-Level Errors
+
+Wallet-level errors are encoded inside `wallet.error` or `wallets[*].error`. These allow partial success.
+
+- `INVALID_ADDRESS`: deterministic caller input problem for a specific wallet
+- `PARTIAL_UPSTREAM_FAILURE`: at least one upstream source succeeded, at least one failed
+- `UPSTREAM_FAILURE`: all configured upstream balance sources failed for that wallet
+
+HTTP semantics for wallet-level failures:
+
+- Single-wallet and multi-wallet endpoints return `200` if the request itself was valid and the service could construct the response body.
+- Clients must inspect the `error` field for each wallet result instead of relying only on the status code.
+- `summary.successful` and `summary.failed` define the aggregate batch outcome.
+
+### Timeout Policy
+
+- Upstream timeout budget per fetch: `10_000ms`
+- API end-to-end timeout budget: `12_000ms`
+- Timeouts are surfaced in wallet-level `sources[*].message` when the response can still be assembled
+- If the overall request budget expires before a valid response body can be produced, return `504 UPSTREAM_TIMEOUT`
+
+## Rate Limiting
+
+Rate limiting uses weighted units instead of flat request counts because a 25-wallet batch is materially more expensive than a metadata request.
+
+### Unit Costs
+
+| Endpoint | Weighted Cost |
+| --- | --- |
+| `GET /v1/health` | `1` unit |
+| `GET /v1/metadata` | `1` unit |
+| `GET /v1/wallets/{walletAddress}/balance` | `2` units |
+| `POST /v1/wallets/balances` | `2 x unique_wallet_count` units |
+
+Rationale:
+
+- Each wallet balance currently maps to two upstream reads: Polymarket value and Polygon USDC.e.
+- Weighted units keep rate-limit math aligned with actual upstream cost.
+
+### Tiers
+
+| Tier | Minute Budget | Burst Budget | Max Unique Wallets Per Batch |
+| --- | --- | --- | --- |
+| Anonymous demo | `20` units per minute | `10` units | `5` |
+| API key default | `300` units per minute | `100` units | `25` |
+
+Burst behavior:
+
+- Burst budget is evaluated before upstream work starts.
+- Requests that exceed remaining burst capacity are rejected immediately.
+- No server-side queueing for over-limit requests in v1.
+
+### 429 Behavior
+
+`429` responses return:
+
+- `retry-after`: seconds until the next safe retry window
+- `x-ratelimit-limit`
+- `x-ratelimit-remaining`
+- `x-ratelimit-reset`
+- `x-ratelimit-requested-units`
+
+Example `429` body:
+
+```json
+{
+  "error": {
+    "code": "RATE_LIMITED",
+    "message": "Rate limit exceeded for anonymous demo tier.",
+    "retryable": true,
+    "requestId": "req_01HV6P7C7M1R8Y8Y7F8A2Y1X5C"
+  }
+}
+```
+
+## Auth Model
+
+Two access tiers are supported in v1.
+
+### Anonymous Demo
+
+- No API key required.
+- Intended for first-party demo usage and lightweight evaluation, not production automation.
+- Lower rate limits, lower batch cap, and stricter abuse heuristics.
+- CORS should allow only approved first-party origins for anonymous browser traffic.
+- Server-to-server anonymous traffic is unsupported and may be blocked aggressively.
+
+### API Keys
+
+- `Authorization: Bearer <api_key>` is the preferred format.
+- `x-api-key` is accepted for compatibility.
+- API keys unlock the production batch cap and higher weighted budgets.
+- Keys are scoped to a caller identity for auditing and abuse isolation.
+- Raw API keys must never be logged.
+
+Auth precedence:
+
+- If both bearer auth and `x-api-key` are supplied, bearer auth wins.
+- If auth is absent, the caller is evaluated as anonymous demo.
+
+## Caching Strategy
+
+Caching is required to control upstream cost and keep response latency stable.
+
+### TTLs by Endpoint
+
+| Endpoint | Cache Policy | TTL |
+| --- | --- | --- |
+| `GET /v1/health` | `no-store` | `0s` |
+| `GET /v1/metadata` | Public cacheable | `300s` |
+| `GET /v1/wallets/{walletAddress}/balance` | Read-through cache, `stale-if-error` | `15s` fresh, `30s` stale fallback |
+| `POST /v1/wallets/balances` | Composed from per-wallet cache plus short response memoization | `15s` per wallet, `5s` assembled batch memo |
+
+Implementation details:
+
+- Cache keys normalize wallet addresses by lowercasing and trimming.
+- Batch requests reuse per-wallet cached records instead of caching only full batch payloads.
+- Duplicate addresses are removed before cache lookup and upstream fan-out.
+- Cache hit and stale-serve rates must be tracked by endpoint and auth tier.
+- Cache entries are safe to serve across callers because no user-specific private data is included in the response body.
+
+## Abuse Controls and Anti-Scraping Guardrails
+
+- No wildcard CORS for anonymous balance endpoints.
+- Enforce per-IP, per-origin, per-user-agent, and per-API-key rate limiting where applicable.
+- Cap request body size and batch size before parsing or fan-out.
+- Reject unsupported chains and malformed wallet inputs early.
+- Require a non-empty `User-Agent` header for anonymous traffic.
+- Monitor for high-cardinality sequential wallet scans and downgrade or block abusive callers.
+- Keep public error messages concise; do not echo raw upstream payloads beyond useful diagnostics.
+- Reserve the right to require API keys for callers that repeatedly bypass anonymous-demo intent.
+
+## Observability
+
+### Metrics
+
+Minimum metrics for launch:
+
+- `api_requests_total{endpoint,method,status_code,auth_tier}`
+- `api_request_duration_ms{endpoint,auth_tier}`
+- `wallets_requested_total{endpoint,auth_tier}`
+- `wallet_result_errors_total{code,source}`
+- `upstream_requests_total{source,status}`
+- `upstream_request_duration_ms{source}`
+- `cache_hits_total{endpoint}`
+- `cache_stale_serves_total{endpoint}`
+- `rate_limit_rejections_total{auth_tier}`
+
+### Logs
+
+All requests should emit a structured log entry with:
+
+- `requestId`
+- `endpoint`
+- `method`
+- `authTier`
+- `chain`
+- `walletCount`
+- `statusCode`
+- `durationMs`
+- `cacheStatus`
+- `summary.successful`
+- `summary.failed`
+- `error.code` when present
+
+Do not log:
+
+- Raw API keys
+- Full upstream response bodies
+- Personally identifying user data beyond wallet addresses already present in the request
+
+### SLOs
+
+Initial service objectives:
+
+- `99.9%` monthly availability for `GET /v1/health` and `GET /v1/metadata`
+- `99.5%` monthly availability for single-wallet balance reads
+- `99.0%` monthly availability for multi-wallet balance reads up to the documented limits
+- `p95 < 250ms` for health and metadata
+- `p95 < 2.5s` for single-wallet balance reads
+- `p95 < 6s` for multi-wallet reads up to `25` unique wallets
+
+## Versioning Strategy
+
+- Use URL versioning starting with `/v1`.
+- Additive fields and additive enum values are allowed within a major version.
+- Renames, removals, semantic contract changes, or default-behavior changes require `/v2`.
+- When a breaking change is introduced, keep the previous version available for at least `90` days after announcing deprecation.
+- Deprecation should be communicated in docs first and, when relevant, via `Deprecation` and `Sunset` headers.
+
+## Migration Path from Current MCP Usage
+
+The current MCP server already exposes:
+
+- `get_wallet_balance`
+- `get_multi_wallet_balances`
+
+Those tools should remain supported, but they should stop being the place where product policy is defined.
+
+### Mapping
+
+| MCP Tool | REST Endpoint |
+| --- | --- |
+| `get_wallet_balance` | `GET /v1/wallets/{walletAddress}/balance` |
+| `get_multi_wallet_balances` | `POST /v1/wallets/balances` |
+
+### Migration Plan
+
+1. Keep the existing shared wallet-balance service as the single source of normalization and error semantics.
+2. Implement REST handlers that reuse the same DTOs already returned in MCP `structuredContent`.
+3. Update MCP handlers to stay thin: parse arguments, call shared services, and format MCP responses.
+4. Move all new documentation and integration examples to REST first; keep MCP examples for agent and tool users.
+5. Once REST is stable in production, treat MCP as an adapter contract with the same core fields and error codes, not a separate product surface.
+
+Compatibility requirements:
+
+- REST and MCP must share the same wallet result shape wherever possible.
+- Error codes already used in MCP should be preserved in REST unless there is a strong HTTP-specific reason not to.
+- Batch dedupe, `summary` semantics, supported chain behavior, and upstream partial handling must remain consistent across both surfaces.
+
+## Implementation Phases
+
+### Phase 0: Spec Approval
+
+Scope:
+
+- Align endpoint names, response shapes, and rollout policy in docs.
+
+Acceptance criteria:
+
+- Product and engineering agree REST is the primary public API direction.
+- This document is approved as the baseline contract.
+- No runtime code changes are required in this phase.
+
+### Phase 1: Shared Core Hardening
+
+Scope:
+
+- Confirm shared wallet-balance services cleanly support both REST and MCP.
+- Add any missing internal abstractions for request IDs, cache hooks, and error mapping.
+
+Acceptance criteria:
+
+- REST handlers and MCP handlers can use the same service module without duplicated upstream logic.
+- Existing MCP behavior remains unchanged for current clients.
+- Validation rules for chain support, batch caps, and wallet normalization are centralized.
+
+### Phase 2: REST Endpoint Delivery
+
+Scope:
+
+- Implement `/v1/wallets/{walletAddress}/balance`
+- Implement `/v1/wallets/balances`
+- Implement `/v1/health`
+- Implement `/v1/metadata`
+
+Acceptance criteria:
+
+- All four endpoints return the documented shapes.
+- Response headers include request ID, API version, cache policy, and rate-limit headers.
+- Single-wallet and batch responses match the documented field names and semantics.
+
+### Phase 3: Production Controls
+
+Scope:
+
+- Add auth tiers, weighted rate limiting, cache behavior, and abuse protection.
+
+Acceptance criteria:
+
+- Anonymous demo and API-key tiers are enforced distinctly.
+- `429` behavior matches this spec, including headers and body shape.
+- Cache metrics and upstream error metrics are visible on an operational dashboard.
+
+### Phase 4: Rollout and MCP Alignment
+
+Scope:
+
+- Update first-party clients and docs to recommend REST first.
+- Keep MCP working as a thin adapter over the shared core.
+
+Acceptance criteria:
+
+- README and developer docs point new integrations to REST.
+- MCP tool output remains compatible with the current balance schema.
+- Launch review confirms docs, observability, and abuse controls are in place before public announcement.
+
+## Launch Checklist
+
+- REST contract documented and approved
+- README updated to state REST-primary and MCP-adapter direction
+- Endpoint-level auth, rate limit, and cache behavior implemented
+- Dashboard and alert coverage for upstream latency, 429s, and partial failures
+- MCP compatibility smoke-tested against existing tool callers
+

@@ -15,14 +15,17 @@ Track and compare Polymarket wallet performance.
 ## Architecture
 
 ```text
-Browser → Supabase Edge Function → Polymarket Data API
-                ↓
-          CORS proxy + pagination
-
-MCP Client → MCP Server → Polymarket Data API + Polygon RPC
+Browser / External Client → REST API (/v1) → Shared wallet balance service → Polymarket Data API + Polygon RPC
+LLM / MCP Client          → MCP adapter     → Shared wallet balance service
 ```
 
-The edge function (`supabase/functions/polymarket-proxy`) proxies requests to Polymarket's API, handling CORS and paginating through all closed positions/trades.
+Today, the app still uses the edge function (`supabase/functions/polymarket-proxy`) to proxy requests to Polymarket's API, handle CORS, and paginate through closed positions and trades. The REST spec below describes the planned public API direction on top of the shared wallet-balance services.
+
+## API Direction
+
+PredictionWallets is moving toward a REST-first API surface. REST is the primary contract for external integrations, while MCP remains supported as a thin adapter over the same shared wallet-balance services for LLM and tool-calling clients.
+
+See [docs/REST_API_SPEC.md](docs/REST_API_SPEC.md) for the proposed REST endpoints, schemas, auth model, rate limits, caching, observability, and rollout plan.
 
 ## Setup
 
@@ -56,6 +59,8 @@ Example client configuration:
   }
 }
 ```
+
+The current MCP server remains available for tool-driven workflows, but new integrations should target the REST contract described in [docs/REST_API_SPEC.md](docs/REST_API_SPEC.md).
 
 Use the MCP entrypoint directly for client configs so `StdioServerTransport` keeps stdout clean for JSON-RPC. If your client does not resolve local project binaries, point `command` to `/absolute/path/to/predictionwallets/node_modules/.bin/tsx` instead of wrapping the server with `npm run`.
 
